@@ -7,7 +7,6 @@ import { useState, useEffect, useCallback } from 'react';
 import { matchApi, type MatchScoreInput } from '@/features/matches';
 import { MatchWithDetails, Goal } from '@shared/types';
 import { Modal } from '@/components/ui/Modal';
-import { supabase } from '@/lib/supabase';
 
 // API から返される拡張 Goal 型
 interface ExtendedGoal extends Goal {
@@ -354,9 +353,23 @@ function MatchResult() {
       if (scoreForm.hasPenaltyShootout) {
         scoreData.homePk = parseInt(scoreForm.homePK) || 0;
         scoreData.awayPk = parseInt(scoreForm.awayPK) || 0;
+        // PK 戦の入力ミスは保存前に知らせる（DB 関数 save_match_result も同じ検査をする）
+        const homeSum = scoreData.homeScoreHalf1 + scoreData.homeScoreHalf2;
+        const awaySum = scoreData.awayScoreHalf1 + scoreData.awayScoreHalf2;
+        if (homeSum !== awaySum) {
+          toast.error('PK戦は前後半の合計が同点のときだけ入力できます。スコアを確認するか、PK戦のチェックを外してください');
+          return;
+        }
+        if (scoreData.homePk === scoreData.awayPk) {
+          toast.error('PK戦のスコアが同数です。勝敗が決まるスコアを入力してください');
+          return;
+        }
       }
 
-      await matchApi.updateScore(selectedMatch.id, scoreData);
+      // 画面を開いた時点の更新時刻を渡す。他の端末が先に同じ試合を更新していたら DB が拒否する
+      await matchApi.updateScore(selectedMatch.id, scoreData, {
+        expectedUpdatedAt: selectedMatch.updatedAt || null,
+      });
 
       // 試合リストを更新
       const homeScoreHalf1 = parseInt(scoreForm.homeScoreHalf1) || 0;
@@ -839,23 +852,18 @@ function MatchResult() {
                   if (!confirm('この試合の結果をリセットしますか？スコアと得点者が削除されます。')) return;
                   setSaving(true);
                   try {
-                    // 得点者を削除
-                    await supabase.from('goals').delete().eq('match_id', selectedMatch.id);
-                    // スコアをリセット
-                    await supabase.from('matches').update({
-                      status: 'scheduled',
-                      home_score_half1: null, home_score_half2: null, home_score_total: null,
-                      away_score_half1: null, away_score_half2: null, away_score_total: null,
-                      home_pk: null, away_pk: null,
-                      has_penalty_shootout: false,
-                      result: null,
-                    } as never).eq('id', selectedMatch.id);
+                    // スコア・PK・得点者の削除を DB 関数 1 回で行う（順位表も DB が直す）。
+                    // 失敗（担当外の会場など）は例外になるので、成功と表示してしまうことがない。
+                    // 保存と同じく、一覧を読み込んだ時点の更新時刻を渡す（他の端末が先に更新していたら拒否される）
+                    await matchApi.resetResult(selectedMatch.id, {
+                      expectedUpdatedAt: selectedMatch.updatedAt || null,
+                    });
                     await fetchMatches();
                     setShowModal(false);
                     toast.success('結果をリセットしました');
                   } catch (err) {
                     console.error(err);
-                    toast.error('リセットに失敗しました');
+                    toast.error(err instanceof Error ? err.message : 'リセットに失敗しました');
                   } finally {
                     setSaving(false);
                   }

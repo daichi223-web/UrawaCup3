@@ -4,6 +4,7 @@
  */
 
 import type { TeamForAssignment } from '../types'
+import { getVenuePairIndices } from '../pattern'
 
 /**
  * 配列の全順列を生成
@@ -44,18 +45,11 @@ export function buildDay1OpponentsMap(
 ): Map<number, Set<number>> {
   const opponents = new Map<number, Set<number>>()
 
-  // A戦の対戦ペア（スロット順での位置: 1vs2, 3vs4, 2vs3, 1vs4）
-  const aMatchPairs: [number, number][] = [
-    [0, 1],
-    [2, 3],
-    [1, 2],
-    [0, 3],
-  ]
-
   for (const [, teams] of day1Assignments) {
     if (teams.length < 4) continue
 
-    for (const [idx1, idx2] of aMatchPairs) {
+    // その並び順・チーム構成で実際に組まれる A戦（pattern.ts と同じ対応）
+    for (const [idx1, idx2] of getVenuePairIndices(teams).aPairs) {
       const team1 = teams[idx1]
       const team2 = teams[idx2]
 

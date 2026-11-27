@@ -1,7 +1,8 @@
 // src/features/matches/api.ts
 // 試合API呼び出し - Supabase版
-import { matchesApi, standingsApi } from '@/lib/api';
+import { matchesApi } from '@/lib/api';
 import { supabase } from '@/lib/supabase';
+import { toAppError } from '@/lib/dbErrors';
 import type {
   Match,
   MatchScoreInput,
@@ -226,7 +227,13 @@ export const matchApi = {
   },
 
   // スコア入力
-  updateScore: async (id: number, data: MatchScoreInput): Promise<Match> => {
+  // DB 関数 save_match_result を 1 回呼ぶ。スコア・PK・得点者の置換・入力者/時刻の記録・
+  // 順位表の更新が DB の中の 1 トランザクションで行われる（途中で失敗したら全部が元のまま）。
+  updateScore: async (
+    id: number,
+    data: MatchScoreInput,
+    options?: { expectedUpdatedAt?: string | null }
+  ): Promise<Match> => {
     // スコアが実際に入力されているかチェック
     // null/undefinedはスコア未入力、0は正当なスコア（0点）として扱う
     const hasScoreInput =
@@ -239,112 +246,72 @@ export const matchApi = {
     // スコア未入力の場合は'scheduled'のまま（または既存のstatus維持）
     const status = data.status || (hasScoreInput ? 'completed' : 'scheduled');
 
-    const match = await matchesApi.updateScore(id, {
-      home_score_half1: data.homeScoreHalf1,
-      home_score_half2: data.homeScoreHalf2,
-      away_score_half1: data.awayScoreHalf1,
-      away_score_half2: data.awayScoreHalf2,
-      status: status,
-    });
-
-    // 得点者を保存（既存の得点を削除して再登録）
-    if (data.goals && data.goals.length > 0) {
-      try {
-        // 既存の得点を削除
-        await supabase
-          .from('goals')
-          .delete()
-          .eq('match_id', id);
-
-        // 新しい得点を登録
-        const goalsToInsert = data.goals.map(g => ({
-          match_id: id,
-          team_id: g.teamId,
-          player_id: g.playerId,
-          player_name: g.scorerName,
-          jersey_number: g.jerseyNumber || null,
-          minute: g.minute,
-          half: g.half,
-          is_own_goal: g.isOwnGoal || false,
-          assist_player_id: g.assistPlayerId || null,
-          assist_player_name: g.assistPlayerName || null,
-          assist_jersey_number: g.assistJerseyNumber || null,
-        }));
-
-        const { error: goalsError } = await supabase
-          .from('goals')
-          .insert(goalsToInsert as never);
-
-        if (goalsError) {
-          console.error('[Goals] Failed to save goals:', goalsError);
-          throw new Error(`得点者の保存に失敗しました: ${goalsError.message}`);
-        }
-      } catch (err) {
-        console.error('[Goals] Error saving goals:', err);
-        throw err;
-      }
-    } else {
-      // 得点者が空の場合は既存の得点を削除
-      await supabase
-        .from('goals')
-        .delete()
-        .eq('match_id', id);
+    // 得点者: 画面の形（camelCase）→ DB 関数の形（snake_case）
+    interface GoalInputLike {
+      teamId: number;
+      playerId?: number | null;
+      scorerName?: string;
+      playerName?: string;
+      jerseyNumber?: number | null;
+      minute: number;
+      half: number;
+      isOwnGoal?: boolean;
+      isPenalty?: boolean;
+      assistPlayerId?: number | null;
+      assistPlayerName?: string | null;
+      assistJerseyNumber?: number | null;
     }
+    const goals = ((data.goals ?? []) as unknown as GoalInputLike[]).map((g) => ({
+      team_id: g.teamId,
+      player_id: g.playerId ?? null,
+      player_name: g.scorerName ?? g.playerName ?? '',
+      jersey_number: g.jerseyNumber || null,
+      minute: g.minute,
+      half: g.half,
+      is_own_goal: g.isOwnGoal || false,
+      is_penalty: g.isPenalty || false,
+      assist_player_id: g.assistPlayerId || null,
+      assist_player_name: g.assistPlayerName || null,
+      assist_jersey_number: g.assistJerseyNumber || null,
+    }));
 
-    // スコア更新後に順位表を再計算（group_idがあれば常に実行）
-    try {
-      const { data: matchDataRaw } = await supabase
-        .from('matches')
-        .select('tournament_id, group_id, stage')
-        .eq('id', id)
-        .single();
+    const match = await matchesApi.updateScore(
+      id,
+      {
+        home_score_half1: data.homeScoreHalf1,
+        home_score_half2: data.homeScoreHalf2,
+        away_score_half1: data.awayScoreHalf1,
+        away_score_half2: data.awayScoreHalf2,
+        // PK 戦（以前はここで捨てていたため、準決勝が同点だと決勝へ進めなかった: R-07）
+        has_penalty_shootout: data.hasPenaltyShootout === true,
+        home_pk: data.hasPenaltyShootout ? data.homePk ?? null : null,
+        away_pk: data.hasPenaltyShootout ? data.awayPk ?? null : null,
+        status: status,
+      },
+      goals,
+      options?.expectedUpdatedAt ?? null
+    );
 
-      const matchData = matchDataRaw as { tournament_id: number; group_id: string | null; stage: string } | null;
-      if (matchData?.tournament_id) {
-        if (matchData.group_id) {
-          console.log('[Standings] Recalculating standings for group:', matchData.group_id);
-          await standingsApi.recalculate(matchData.tournament_id, matchData.group_id);
-        } else {
-          console.log('[Standings] No group_id, recalculating all groups');
-          await standingsApi.recalculate(matchData.tournament_id);
-        }
-        console.log('[Standings] Standings recalculated successfully');
-      }
-    } catch (err) {
-      console.error('[Standings] Failed to recalculate standings:', err);
-      // 順位表の再計算に失敗しても試合結果は保存済みなのでエラーは投げない
-    }
-
-    return match as Match;
+    return match as unknown as Match;
   },
 
-  // 試合削除
+  // 結果のリセット（スコア・PK・得点者を消して未入力に戻す）。DB 関数 1 回。順位表も DB が直す。
+  // expectedUpdatedAt: 画面を開いた時点の updated_at。他の端末が先に更新していたら DB が拒否する（保存と同じ照合）。
+  resetResult: async (id: number, options?: { expectedUpdatedAt?: string | null }): Promise<void> => {
+    const { error } = await supabase.rpc('reset_match_result' as never, {
+      p_match_id: id,
+      p_expected_updated_at: options?.expectedUpdatedAt || null,
+    } as never);
+    if (error) throw toAppError(error, '結果のリセットに失敗しました');
+  },
+
+  // 試合削除（goals は CASCADE で自動削除。順位表は DB のトリガーが計算し直す）
   delete: async (id: number): Promise<void> => {
-    // 削除前に試合情報を取得（順位表再計算のため）
-    const { data: matchRaw } = await supabase
-      .from('matches')
-      .select('tournament_id, group_id, stage')
-      .eq('id', id)
-      .single();
-
-    const match = matchRaw as { tournament_id: number; group_id: string | null; stage: string } | null;
-
-    // 試合削除（goals は CASCADE で自動削除）
     const { error } = await supabase
       .from('matches')
       .delete()
       .eq('id', id);
     if (error) throw error;
-
-    // 予選リーグの試合なら順位表を再計算
-    if (match?.stage === 'preliminary' && match.group_id) {
-      try {
-        console.log('[Standings] Recalculating after match deletion for group:', match.group_id);
-        await standingsApi.recalculate(match.tournament_id, match.group_id);
-      } catch (err) {
-        console.error('[Standings] Failed to recalculate after match deletion:', err);
-      }
-    }
   },
 
   // 承認
@@ -500,4 +467,99 @@ export const matchApi = {
     if (error) throw error;
     return { created: count || matches.length };
   },
+
+  /**
+   * 予選日程の置換（DB 関数 replace_preliminary_schedule を 1 回呼ぶ）。
+   * 会場配置（任意）と予選の全試合を 1 トランザクションで入れ替える。途中で失敗したら全部が元のまま。
+   *
+   * 結果が入力済みの予選試合があるときは、force を付けない限り DB が拒否する
+   * （ResultsExistError。何も変更されない）。
+   *
+   * @param assignments null なら会場配置には触れない
+   */
+  replacePreliminarySchedule: async (
+    tournamentId: number,
+    matches: PreliminaryMatchPayload[],
+    assignments: VenueAssignmentPayload[] | null,
+    options?: { force?: boolean }
+  ): Promise<ReplaceScheduleResult> => {
+    const { data, error } = await supabase.rpc('replace_preliminary_schedule' as never, {
+      p_tournament_id: tournamentId,
+      p_matches: matches,
+      p_assignments: assignments,
+      p_force: options?.force === true,
+    } as never);
+    if (error) throw toAppError(error, '予選日程の置換に失敗しました');
+    return toReplaceResult(data);
+  },
+
+  /**
+   * 最終日の日程の置換（DB 関数 replace_stage_matches を 1 回呼ぶ）。
+   * 指定したステージ（準決勝・3位決定戦・決勝・研修試合）の試合を 1 トランザクションで入れ替える。
+   * 結果が入力済みの試合が含まれるときは、force を付けない限り DB が拒否する（ResultsExistError）。
+   */
+  replaceStageMatches: async (
+    tournamentId: number,
+    stages: FinalDayStage[],
+    matches: StageMatchPayload[],
+    options?: { force?: boolean }
+  ): Promise<ReplaceScheduleResult> => {
+    const { data, error } = await supabase.rpc('replace_stage_matches' as never, {
+      p_tournament_id: tournamentId,
+      p_stages: stages,
+      p_matches: matches,
+      p_force: options?.force === true,
+    } as never);
+    if (error) throw toAppError(error, '最終日の日程の置換に失敗しました');
+    return toReplaceResult(data);
+  },
 };
+
+/** 最終日のステージ（replace_stage_matches で入れ替えられるもの） */
+export type FinalDayStage = 'semifinal' | 'third_place' | 'final' | 'training';
+
+/** replace_preliminary_schedule に渡す試合 1 件 */
+export interface PreliminaryMatchPayload {
+  group_id?: string | null;
+  venue_id: number;
+  home_team_id: number | null;
+  away_team_id: number | null;
+  match_date: string;
+  match_time: string;
+  match_order: number;
+  is_b_match?: boolean;
+  notes?: string | null;
+  home_seed?: string | null;
+  away_seed?: string | null;
+}
+
+/** replace_stage_matches に渡す試合 1 件 */
+export interface StageMatchPayload extends PreliminaryMatchPayload {
+  stage: FinalDayStage;
+}
+
+/** replace_preliminary_schedule に渡す会場配置 1 件 */
+export interface VenueAssignmentPayload {
+  venue_id: number;
+  team_id: number;
+  match_day: number;
+  slot_order: number;
+}
+
+export interface ReplaceScheduleResult {
+  deleted: number;
+  inserted: number;
+  assignments: number;
+  /** 置換で削除された「結果入力済みの試合」の数（force を付けたときだけ 1 以上になりうる） */
+  resultsDiscarded: number;
+}
+
+function toReplaceResult(data: unknown): ReplaceScheduleResult {
+  const r = (data ?? {}) as { deleted?: number; inserted?: number; assignments?: number; results_discarded?: number };
+  return {
+    deleted: r.deleted ?? 0,
+    inserted: r.inserted ?? 0,
+    assignments: r.assignments ?? 0,
+    resultsDiscarded: r.results_discarded ?? 0,
+  };
+}

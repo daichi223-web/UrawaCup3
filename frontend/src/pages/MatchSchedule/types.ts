@@ -80,7 +80,8 @@ export interface TeamApiResponse {
   name: string
   short_name?: string
   group_id?: string
-  seed_number?: number
+  /** グループ内の順番（シード）。DB の列は teams.group_order */
+  group_order?: number | null
   team_type?: 'local' | 'invited'
   region?: string
   league_id?: string | number

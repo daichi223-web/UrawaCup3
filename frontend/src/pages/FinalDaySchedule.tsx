@@ -27,6 +27,7 @@ import { useTeams } from '@/features/teams/hooks';
 import { useVenuesByTournament, useUpdateVenue } from '@/features/venues/hooks';
 import { useAppStore } from '@/stores/appStore';
 import { supabase } from '@/lib/supabase';
+import { withResultsOverwriteConfirm } from '@/lib/dbErrors';
 
 // クリック入れ替え用の型
 interface SwapSlot {
@@ -271,7 +272,7 @@ export default function FinalDaySchedule() {
       .eq('tournament_id', tournamentId)
       .eq('stage', 'preliminary');
 
-    const incompleteCount = (prelimMatches || []).filter(m => m.status !== 'completed').length;
+    const incompleteCount = ((prelimMatches || []) as Array<{ status: string }>).filter(m => m.status !== 'completed').length;
 
     if (incompleteCount > 0) {
       if (!confirm(
@@ -289,12 +290,21 @@ export default function FinalDaySchedule() {
   const executeGenerate = async (qualificationRule: 'group_based' | 'overall_ranking') => {
     setShowGenerateDialog(false);
     try {
-      await generateSchedule.mutateAsync({ qualificationRule });
+      // 結果が入力済みの最終日の試合（準決勝など）があると DB が拒否する。
+      // 件数を示して確認し、承諾されたときだけ上書きする（R-09）
+      const created = await withResultsOverwriteConfirm(
+        (force) => generateSchedule.mutateAsync({ qualificationRule, force }),
+        '最終日（決勝トーナメント・研修試合）'
+      );
+      if (!created) {
+        toast('生成を取りやめました（既存の日程と結果はそのままです）');
+        return;
+      }
       toast.success('組み合わせを生成しました');
       refetch();
     } catch (error) {
       console.error('Failed to generate schedule:', error);
-      toast.error('生成に失敗しました');
+      toast.error(error instanceof Error && error.message ? error.message : '生成に失敗しました');
     }
   };
 

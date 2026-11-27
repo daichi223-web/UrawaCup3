@@ -8,8 +8,8 @@ import toast from 'react-hot-toast'
 import { tournamentsApi, venuesApi, matchesApi, teamsApi } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
 import { useAppStore } from '@/stores/appStore'
-import { venueAssignmentApi } from '@/features/venue-assignments/api'
-import { matchApi } from '@/features/matches/api'
+import { matchApi, type VenueAssignmentPayload } from '@/features/matches/api'
+import { withResultsOverwriteConfirm } from '@/lib/dbErrors'
 import { finalDayApi } from '@/features/final-day/api'
 import { standingApi } from '@/features/standings/api'
 import { useConstraintSettingsStore } from '@/stores/constraintSettingsStore'
@@ -377,15 +377,17 @@ export function useMatchSchedule() {
       const venueList = targetVenues.map((v: VenueApiResponse) => ({ id: v.id, name: v.name, groupId: v.group_id }))
       const tExt = tournament as Tournament & TournamentWithConstraints
       const scheduleConfig = {
-        startTime: tournament.preliminaryStartTime || tExt.preliminary_start_time || '09:00',
-        matchDuration: tournament.matchDuration || tExt.match_duration || 50,
-        intervalMinutes: tournament.intervalMinutes || tExt.interval_minutes || 15,
+        startTime: tExt.preliminaryStartTime || tExt.preliminary_start_time || '09:00',
+        matchDuration: tExt.matchDuration || tExt.match_duration || 50,
+        intervalMinutes: tExt.intervalMinutes || tExt.interval_minutes || 15,
         matchesPerTeamPerDay: tExt.matches_per_team_per_day || 2,
       }
 
       let result
       const teamInfoList: ScheduleTeamInfo[] = []
       let validationErrors: string[] = []
+      // 1リーグ制のときだけ会場配置も入れ替える（グループ制では null = 配置に触れない）
+      let assignmentsToSave: VenueAssignmentPayload[] | null = null
 
       if (!useGroupSystem) {
         if (teams.length < 2) throw new Error('チームが2チーム以上必要です')
@@ -409,11 +411,11 @@ export function useMatchSchedule() {
         targetVenues.forEach((v: VenueApiResponse) => venueNames.set(v.id, v.name))
         const day1AssignmentInfos = convertToVenueAssignmentInfos(day1OptResult.assignments, venueNames, 1)
         const day2AssignmentInfos = convertToVenueAssignmentInfos(day2OptResult.assignments, venueNames, 2)
-        await venueAssignmentApi.deleteByTournament(tournamentId)
-        const day1DbAssignments = day1AssignmentInfos.map((a) => ({ tournament_id: tournamentId, venue_id: a.venueId, team_id: a.teamId, match_day: 1, slot_order: a.slotOrder }))
-        if (day1DbAssignments.length > 0) await venueAssignmentApi.bulkInsert(day1DbAssignments)
-        const day2DbAssignments = day2AssignmentInfos.map((a) => ({ tournament_id: tournamentId, venue_id: a.venueId, team_id: a.teamId, match_day: 2, slot_order: a.slotOrder }))
-        if (day2DbAssignments.length > 0) await venueAssignmentApi.bulkInsert(day2DbAssignments)
+        // 会場配置はここでは DB に書かない。下で試合と一緒に 1 回の DB 関数で入れ替える（R-09）
+        assignmentsToSave = [
+          ...day1AssignmentInfos.map((a) => ({ venue_id: a.venueId, team_id: a.teamId, match_day: 1, slot_order: a.slotOrder })),
+          ...day2AssignmentInfos.map((a) => ({ venue_id: a.venueId, team_id: a.teamId, match_day: 2, slot_order: a.slotOrder })),
+        ]
         result = generateVenueBasedSchedule(day1AssignmentInfos, day2AssignmentInfos, venueList, day1Date, day2Date, scheduleConfig)
         if (!result.success || result.matches.length === 0) throw new Error('日程生成に失敗しました: ' + result.warnings.join(', '))
         result.warnings = [...result.warnings, ...optimizationWarnings]
@@ -428,9 +430,13 @@ export function useMatchSchedule() {
           groupedTeams[groupId].push(team)
         }
         for (const [groupId, gTeams] of Object.entries(groupedTeams)) {
-          gTeams.sort((a, b) => (a.seed_number || a.id) - (b.seed_number || b.id))
+          // シードは teams.group_order（グループ内の順番）。全チームに 1〜チーム数が重複なく入っているときだけ使い、
+          // 未設定・重複があるときは従来どおり登録順（ID 順）で 1,2,3… を振る（R-27）
+          const orders = gTeams.map((t) => t.group_order)
+          const usable = orders.every((o) => typeof o === 'number' && o >= 1 && o <= gTeams.length) && new Set(orders).size === gTeams.length
+          gTeams.sort((a, b) => (usable ? (a.group_order as number) - (b.group_order as number) : a.id - b.id))
           gTeams.forEach((team, index) => {
-            teamInfoList.push({ id: team.id, name: team.name, shortName: team.short_name, groupId: groupId, seedNumber: team.seed_number || (index + 1) })
+            teamInfoList.push({ id: team.id, name: team.name, shortName: team.short_name, groupId: groupId, seedNumber: index + 1 })
           })
         }
         result = generateUrawaCupSchedule(teamInfoList, venueList, day1Date, day2Date, scheduleConfig)
@@ -440,16 +446,27 @@ export function useMatchSchedule() {
         if (consecutiveWarnings.length > 0) validationErrors = [...validationErrors, ...consecutiveWarnings]
       }
 
-      await matchApi.deleteByStage(tournamentId, 'preliminary')
-      await standingApi.clearStandings(tournamentId)
+      // 予選の全試合（と 1リーグ制の会場配置）を、DB 関数 1 回で入れ替える。
+      // 以前は「配置の削除→挿入→試合の削除→順位表クリア→試合の挿入」を別々に送っていて、
+      // 途中で失敗すると日程が消えたままになった（R-09）。順位表は DB が計算し直す。
       const matchesToInsert = result.matches.map((m, index) => ({
-        tournament_id: tournamentId, group_id: m.groupId, home_team_id: m.homeTeamId, away_team_id: m.awayTeamId,
-        venue_id: m.venueId, match_date: m.matchDate, match_time: m.matchTime, match_order: index + 1, stage: 'preliminary', status: 'scheduled', is_b_match: 'isBMatch' in m ? (m as { isBMatch?: boolean }).isBMatch || false : false,
+        group_id: m.groupId, home_team_id: m.homeTeamId, away_team_id: m.awayTeamId,
+        venue_id: m.venueId, match_date: m.matchDate, match_time: m.matchTime, match_order: index + 1, is_b_match: 'isBMatch' in m ? (m as { isBMatch?: boolean }).isBMatch || false : false,
       }))
-      await matchApi.bulkInsert(matchesToInsert)
-      return { created: matchesToInsert.length, warnings: [...result.warnings, ...validationErrors] }
+      // 結果が入力済みの予選試合があると DB が拒否する。件数を示して確認し、承諾されたときだけ上書きする
+      const saved = await withResultsOverwriteConfirm(
+        (force) => matchApi.replacePreliminarySchedule(tournamentId, matchesToInsert, assignmentsToSave, { force }),
+        '予選リーグ'
+      )
+      if (!saved) return { created: 0, cancelled: true, warnings: [] as string[] }
+      return { created: saved.inserted, cancelled: false, warnings: [...result.warnings, ...validationErrors] }
     },
     onSuccess: (data) => {
+      if (data.cancelled) {
+        toast('日程の生成を取りやめました（既存の日程と結果はそのままです）')
+        setShowGenerateModal(false)
+        return
+      }
       toast.success(`予選リーグ ${data.created}試合を生成しました`)
       if (data.warnings?.length) data.warnings.forEach((w: string) => toast(w, { icon: '⚠️' }))
       queryClient.invalidateQueries({ queryKey: ['matches', tournamentId] })
@@ -465,10 +482,20 @@ export function useMatchSchedule() {
   // 最終日生成（決勝トーナメント＋研修試合を同時生成）
   const generateFinalsMutation = useMutation({
     mutationFn: async (options?: { qualificationRule?: 'group_based' | 'overall_ranking' }) => {
-      const createdMatches = await finalDayApi.generateFinalDaySchedule(tournamentId, options)
-      return { created: createdMatches.length, warnings: [] as string[] }
+      // 結果が入力済みの最終日の試合（準決勝など）があると DB が拒否する。確認が取れたときだけ上書きする
+      const createdMatches = await withResultsOverwriteConfirm(
+        (force) => finalDayApi.generateFinalDaySchedule(tournamentId, { ...options, force }),
+        '最終日（決勝トーナメント・研修試合）'
+      )
+      if (!createdMatches) return { created: 0, cancelled: true, warnings: [] as string[] }
+      return { created: createdMatches.length, cancelled: false, warnings: [] as string[] }
     },
     onSuccess: (data) => {
+      if (data.cancelled) {
+        toast('最終日の生成を取りやめました（既存の日程と結果はそのままです）')
+        setShowGenerateModal(false)
+        return
+      }
       toast.success(`最終日 ${data.created}試合を生成しました`)
       queryClient.invalidateQueries({ queryKey: ['matches', tournamentId] })
       setShowGenerateModal(false)
@@ -479,10 +506,19 @@ export function useMatchSchedule() {
   // 研修試合生成
   const generateTrainingMutation = useMutation({
     mutationFn: async () => {
-      const createdMatches = await finalDayApi.generateTrainingMatches(tournamentId)
-      return { created: createdMatches.length, warnings: [] as string[] }
+      const createdMatches = await withResultsOverwriteConfirm(
+        (force) => finalDayApi.generateTrainingMatches(tournamentId, { force }),
+        '研修試合'
+      )
+      if (!createdMatches) return { created: 0, cancelled: true, warnings: [] as string[] }
+      return { created: createdMatches.length, cancelled: false, warnings: [] as string[] }
     },
     onSuccess: (data) => {
+      if (data.cancelled) {
+        toast('研修試合の生成を取りやめました（既存の日程と結果はそのままです）')
+        setShowGenerateModal(false)
+        return
+      }
       toast.success(`研修試合 ${data.created}試合を生成しました`)
       queryClient.invalidateQueries({ queryKey: ['matches', tournamentId] })
       setShowGenerateModal(false)

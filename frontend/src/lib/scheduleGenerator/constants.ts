@@ -76,6 +76,8 @@ export const B_MATCH_PAIR_OPTIONS: Record<BMatchPattern, [number, number][]> = {
 }
 
 // A戦ペアのインデックス（パターンB基準）
+// 注意: これは標準パターン B のときだけ正しい。地元校/招待校の構成で実際のパターンは変わるので、
+// 採点やペア抽出には pattern.ts の getVenuePairIndices() を使うこと（R-10）。
 export const A_MATCH_PAIR_INDICES: [number, number][] = [
   [0, 1], [2, 3], [1, 2], [0, 3]
 ]

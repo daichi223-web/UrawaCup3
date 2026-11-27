@@ -48,6 +48,13 @@ export {
   FOUR_TEAM_MATCH_PATTERN,
 } from './constants'
 
+// 会場内の試合パターン（並び順 → A戦/B戦。最適化と試合生成の共通定義）
+export {
+  getVenueMatchPattern,
+  getVenuePairIndices,
+} from './pattern'
+export type { PairIndex } from './pattern'
+
 // Utils
 export {
   generateKickoffTimes,

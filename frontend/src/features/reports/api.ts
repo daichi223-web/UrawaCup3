@@ -130,6 +130,7 @@ interface TournamentInfo {
 interface SenderSettingsQuery {
   recipient?: string
   sender_name?: string
+  sender_organization?: string
   contact?: string
 }
 
@@ -441,7 +442,7 @@ export const reportApi = {
           4: { cellWidth: 15 },  // 前後半
           5: { cellWidth: 30 },  // アウェイ
           6: { cellWidth: 55, fontSize: scorerFontSize },  // 得点者（自動縮小）
-        },
+        } as Record<number, { cellWidth?: number; fontSize?: number }>,
       });
 
       // フッター

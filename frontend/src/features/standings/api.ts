@@ -2,6 +2,7 @@
 // 順位表API呼び出し - Supabase版
 import { standingsApi } from '@/lib/api';
 import { supabase } from '@/lib/supabase';
+import { compareOverall } from '@/lib/standings';
 import type { GroupStandings, TopScorer, ResolveTiebreakerInput, OverallStandings, OverallStandingEntry } from './types';
 
 // Type for group query result
@@ -189,9 +190,6 @@ export const standingApi = {
       ? 4 // 総合順位ルールでは上位4チーム
       : (tournament?.advancing_teams || 1) * 4; // グループルールではグループ数 × 進出数
 
-    // タイブレーカー設定（デフォルト値を使用）
-    const tiebreakerRules: string[] = ['points', 'goal_difference', 'goals_scored'];
-
     // エントリに変換（試合数 > 0 のチームのみ対象）
     const entries: OverallStandingEntry[] = (standings || [])
       .filter(s => s.played > 0) // 試合入力前のチームは除外
@@ -211,26 +209,10 @@ export const standingApi = {
         lost: s.lost,
       }));
 
-    // タイブレーカー設定に基づいて総合順位をソート
-    entries.sort((a, b) => {
-      for (const rule of tiebreakerRules) {
-        switch (rule) {
-          case 'points':
-            if (a.points !== b.points) return b.points - a.points;
-            break;
-          case 'goal_difference':
-            if (a.goalDifference !== b.goalDifference) return b.goalDifference - a.goalDifference;
-            break;
-          case 'goals_scored':
-            if (a.goalsFor !== b.goalsFor) return b.goalsFor - a.goalsFor;
-            break;
-        }
-      }
-      // 同点の場合はグループID順（安定ソート）
-      const groupA = a.groupId || '';
-      const groupB = b.groupId || '';
-      return groupA.localeCompare(groupB);
-    });
+    // 総合順位の並び: 勝点 → 得失点差 → 総得点。完全に同じときは
+    // グループ ID → グループ内順位 → チーム ID の順で、毎回同じ並びになるようにする
+    // （規則は lib/standings.ts。同率の正式な決め方は大会規定しだい: docs/fixes-2026-11-26.md 判断③）
+    entries.sort(compareOverall);
 
     // 総合順位を付与
     entries.forEach((entry, index) => {

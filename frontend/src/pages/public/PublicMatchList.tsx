@@ -256,6 +256,9 @@ export default function PublicMatchList() {
     // フィルタリングされた試合（時系列順）
     const filteredMatches = filterByGroup(sortedMatches);
 
+    // グループタブは非表示にしてある（コミット 2f43918）。再表示するときに使うので定義は残す
+    void [setSelectedGroup, groupLabels, matchesByGroup, filteredMatches];
+
     return (
         <div className="space-y-4 pb-20">
             {/* 試合リスト */}

@@ -23,7 +23,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
-      '@shared': path.resolve(__dirname, '../shared'),
+      // vite.config.ts / tsconfig.json と同じ場所を指す（以前は ../shared を指していて解決できなかった）
+      '@shared': path.resolve(__dirname, './src/shared'),
     },
   },
 })

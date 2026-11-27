@@ -9,7 +9,7 @@ import type {
   ConstraintScores,
   GeneratedMatchWithBMatch
 } from '../types'
-import { A_MATCH_PAIR_INDICES, B_MATCH_PAIR_INDICES } from '../constants'
+import { getVenuePairIndices } from '../pattern'
 
 /**
  * ペアキーを生成（小さいID-大きいID）
@@ -123,6 +123,7 @@ export function extractDay1BMatchPairs(
 
 /**
  * 会場配置MapからA戦ペアを抽出
+ * （その並び順・チーム構成で実際に組まれる A戦。pattern.ts と同じ対応を使う）
  */
 export function extractAMatchPairsFromAssignments(
   assignments: Map<number, TeamForAssignment[]>
@@ -132,10 +133,8 @@ export function extractAMatchPairsFromAssignments(
   for (const [, teams] of assignments) {
     if (teams.length < 4) continue
 
-    for (const [idx1, idx2] of A_MATCH_PAIR_INDICES) {
-      if (idx1 < teams.length && idx2 < teams.length) {
-        pairs.add(makePairKey(teams[idx1].id, teams[idx2].id))
-      }
+    for (const [idx1, idx2] of getVenuePairIndices(teams).aPairs) {
+      pairs.add(makePairKey(teams[idx1].id, teams[idx2].id))
     }
   }
 
@@ -144,6 +143,7 @@ export function extractAMatchPairsFromAssignments(
 
 /**
  * 会場配置MapからB戦ペアを抽出
+ * （その並び順・チーム構成で実際に組まれる B戦。pattern.ts と同じ対応を使う）
  */
 export function extractBMatchPairsFromAssignments(
   assignments: Map<number, TeamForAssignment[]>
@@ -153,10 +153,8 @@ export function extractBMatchPairsFromAssignments(
   for (const [, teams] of assignments) {
     if (teams.length < 4) continue
 
-    for (const [idx1, idx2] of B_MATCH_PAIR_INDICES) {
-      if (idx1 < teams.length && idx2 < teams.length) {
-        pairs.add(makePairKey(teams[idx1].id, teams[idx2].id))
-      }
+    for (const [idx1, idx2] of getVenuePairIndices(teams).bPairs) {
+      pairs.add(makePairKey(teams[idx1].id, teams[idx2].id))
     }
   }
 

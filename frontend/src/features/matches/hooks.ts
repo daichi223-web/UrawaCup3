@@ -2,6 +2,7 @@
 // 試合 React Query hooks
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { matchApi } from './api';
+import { finalDayApi } from '@/features/final-day/api';
 import type {
   MatchScoreInput,
   CreateMatchInput,
@@ -85,7 +86,11 @@ export function useGenerateMatchSchedule() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (data: MatchGenerateScheduleInput) => matchApi.generateSchedule(data),
+    // 予選日程の生成は日程管理画面（pages/MatchSchedule/useMatchSchedule.ts）にしか実装が無い。
+    // 以前は存在しない matchApi.generateSchedule を呼んでいて、使うと実行時に落ちた。
+    mutationFn: async (_data: MatchGenerateScheduleInput): Promise<never> => {
+      throw new Error('予選日程の生成は「日程管理」画面から行ってください（このフックは未実装です）');
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['standings'] });
@@ -97,7 +102,8 @@ export function useGenerateTrainingMatches() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (tournamentId: number) => matchApi.generateTrainingMatches(tournamentId),
+    // 実装は final-day 側にある（以前は存在しない matchApi.generateTrainingMatches を呼んでいた）
+    mutationFn: (tournamentId: number) => finalDayApi.generateTrainingMatches(tournamentId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['standings'] });
@@ -109,7 +115,8 @@ export function useGenerateFinals() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (tournamentId: number) => matchApi.generateFinals(tournamentId),
+    // 実装は final-day 側にある（以前は存在しない matchApi.generateFinals を呼んでいた）
+    mutationFn: (tournamentId: number) => finalDayApi.generateFinalDaySchedule(tournamentId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['standings'] });

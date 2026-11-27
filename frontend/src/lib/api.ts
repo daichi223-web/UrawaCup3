@@ -15,6 +15,7 @@ import {
   normalizeJerseyNumber,
 } from '@/utils/normalize'
 import { getErrorMessage } from '@/utils/errorHandler'
+import { toAppError } from './dbErrors'
 import {
   validateId,
   validateTeamInput,
@@ -63,20 +64,6 @@ interface TeamRow {
   id: number
   name: string
   tournament_id: number
-  [key: string]: unknown
-}
-
-// Type for match query results (used in standingsApi and matchesApi)
-type MatchRow = {
-  id: number
-  tournament_id: number
-  home_team_id?: number | null
-  away_team_id?: number | null
-  home_score_total?: number | null
-  away_score_total?: number | null
-  result?: string | null
-  status?: string
-  approval_status?: string | null
   [key: string]: unknown
 }
 
@@ -454,35 +441,47 @@ export const matchesApi = {
     return data
   },
 
-  async updateScore(id: number, score: {
-    home_score_half1?: number
-    home_score_half2?: number
-    away_score_half1?: number
-    away_score_half2?: number
-    status?: string
-  }) {
-    const home_total = (score.home_score_half1 ?? 0) + (score.home_score_half2 ?? 0)
-    const away_total = (score.away_score_half1 ?? 0) + (score.away_score_half2 ?? 0)
-
-    // スコアが入力されたら常に結果を計算（status に関係なく）
-    let result: 'home_win' | 'away_win' | 'draw'
-    if (home_total > away_total) result = 'home_win'
-    else if (home_total < away_total) result = 'away_win'
-    else result = 'draw'
-
-    const { data, error } = await supabase
-      .from('matches')
-      .update({
-        ...score,
-        home_score_total: home_total,
-        away_score_total: away_total,
-        result,
-      } as never)
-      .eq('id', id)
-      .select()
-      .single()
-    if (error) handleSupabaseError(error)
-    return data
+  /**
+   * 試合結果の保存（DB 関数 save_match_result を 1 回呼ぶ）。
+   * スコア・PK・得点者・入力者/時刻の記録・順位表の更新が、DB の中の 1 トランザクションで行われる。
+   * 合計点と勝敗（result）は DB 側で計算する。
+   *
+   * @param goals 省略（undefined）なら得点者には触れない。配列なら丸ごと置き換える。
+   * @param expectedUpdatedAt 画面を開いた時点の updated_at。他の端末が先に更新していたら拒否される。
+   */
+  async updateScore(
+    id: number,
+    score: {
+      home_score_half1?: number
+      home_score_half2?: number
+      away_score_half1?: number
+      away_score_half2?: number
+      has_penalty_shootout?: boolean
+      home_pk?: number | null
+      away_pk?: number | null
+      status?: string
+    },
+    goals?: Array<Record<string, unknown>>,
+    expectedUpdatedAt?: string | null
+  ) {
+    const hasPk = score.has_penalty_shootout === true
+    const { data, error } = await supabase.rpc('save_match_result' as never, {
+      p_match_id: id,
+      p_result: {
+        home_score_half1: score.home_score_half1 ?? 0,
+        home_score_half2: score.home_score_half2 ?? 0,
+        away_score_half1: score.away_score_half1 ?? 0,
+        away_score_half2: score.away_score_half2 ?? 0,
+        has_penalty_shootout: hasPk,
+        home_pk: hasPk ? score.home_pk ?? null : null,
+        away_pk: hasPk ? score.away_pk ?? null : null,
+        status: score.status ?? 'completed',
+      },
+      p_goals: goals ?? null,
+      p_expected_updated_at: expectedUpdatedAt || null,
+    } as never)
+    if (error) throw toAppError(error, '試合結果の保存に失敗しました')
+    return data as unknown as Match
   },
 }
 
@@ -611,179 +610,25 @@ export const standingsApi = {
     return sorted
   },
 
-  async recalculate(tournamentId: number, groupId?: string) {
-    // 該当グループの完了済み＆承認済み試合を取得（B戦は除外）
-    // approval_status が null（承認フロー未使用）または 'approved'（承認済み）のみ対象
-    let matchQuery = supabase
-      .from('matches')
-      .select('*')
-      .eq('tournament_id', tournamentId)
-      .eq('status', 'completed')
-      .or('is_b_match.is.null,is_b_match.eq.false')
-      .or('approval_status.is.null,approval_status.eq.approved')
-
-    if (groupId) {
-      matchQuery = matchQuery.eq('group_id', groupId)
-    } else {
-      matchQuery = matchQuery.is('group_id', null)
-    }
-
-    const { data: matchesData, error: matchError } = await matchQuery
-
-    if (matchError) throw matchError
-
-    let matches = (matchesData || []) as MatchRow[]
-
-    // 該当グループのチームを取得
-    let teamQuery = supabase
-      .from('teams')
-      .select('*')
-      .eq('tournament_id', tournamentId)
-
-    if (groupId) {
-      teamQuery = teamQuery.eq('group_id', groupId)
-    }
-
-    const { data: teamsData, error: teamError } = await teamQuery
-
-    if (teamError) throw teamError
-
-    const teams = (teamsData || []) as TeamRow[]
-
-    // フォールバック: group_idで試合が0件だが、試合のgroup_idがnullの場合
-    // チームのIDでフィルタして試合を取得する
-    if (matches.length === 0 && groupId && teams.length > 0) {
-      const teamIds = teams.map(t => t.id)
-      console.log(`[Standings] group_id=${groupId} の試合が0件。チームID (${teamIds.join(',')}) でフォールバック検索`)
-
-      const { data: fallbackData, error: fallbackError } = await supabase
-        .from('matches')
-        .select('*')
-        .eq('tournament_id', tournamentId)
-        .eq('status', 'completed')
-        .or('is_b_match.is.null,is_b_match.eq.false')
-        .or('approval_status.is.null,approval_status.eq.approved')
-        .eq('stage', 'preliminary')
-
-      if (!fallbackError && fallbackData) {
-        const teamIdSet = new Set(teamIds)
-        matches = (fallbackData as MatchRow[]).filter(m =>
-          teamIdSet.has(m.home_team_id) || teamIdSet.has(m.away_team_id)
-        )
-        console.log(`[Standings] フォールバック: ${matches.length} 試合を検出（チームID照合）`)
-      }
-    }
-
-    console.log(`[Standings] Found ${matches.length} completed+approved matches for group ${groupId || '(single league)'}`)
-    console.log(`[Standings] Found ${teams.length} teams for group ${groupId || '(all teams)'}`)
-
-    // 得点設定とタイブレーカー設定（デフォルト値を使用）
-    // 注: tournament_settingsテーブルが未作成のため、標準的なサッカーの得点方式を適用
-    const pointsForWin = 3
-    const pointsForDraw = 1
-    const pointsForLoss = 0
-    const tiebreakerRules: string[] = ['points', 'goal_difference', 'goals_scored']
-
-    // チームごとの成績を計算
-    const stats = new Map<number, {
-      played: number; won: number; drawn: number; lost: number;
-      goals_for: number; goals_against: number;
-    }>()
-
-    for (const team of teams) {
-      stats.set(team.id, { played: 0, won: 0, drawn: 0, lost: 0, goals_for: 0, goals_against: 0 })
-    }
-
-    for (const match of matches) {
-      if (!match.home_team_id || !match.away_team_id) continue
-
-      const homeStats = stats.get(match.home_team_id)
-      const awayStats = stats.get(match.away_team_id)
-      if (!homeStats || !awayStats) continue
-
-      const homeScore = match.home_score_total ?? 0
-      const awayScore = match.away_score_total ?? 0
-
-      homeStats.played++
-      awayStats.played++
-      homeStats.goals_for += homeScore
-      homeStats.goals_against += awayScore
-      awayStats.goals_for += awayScore
-      awayStats.goals_against += homeScore
-
-      // resultフィールドがない場合はスコアから勝敗を判定
-      const result = match.result || (
-        homeScore > awayScore ? 'home_win' :
-        homeScore < awayScore ? 'away_win' : 'draw'
-      )
-
-      if (result === 'home_win') {
-        homeStats.won++
-        awayStats.lost++
-      } else if (result === 'away_win') {
-        awayStats.won++
-        homeStats.lost++
-      } else {
-        homeStats.drawn++
-        awayStats.drawn++
-      }
-    }
-
-    // 順位を計算してDBに保存
-    const standings = Array.from(stats.entries()).map(([teamId, s]) => ({
-      tournament_id: tournamentId,
-      group_id: groupId || null,
-      team_id: teamId,
-      played: s.played,
-      won: s.won,
-      drawn: s.drawn,
-      lost: s.lost,
-      goals_for: s.goals_for,
-      goals_against: s.goals_against,
-      goal_difference: s.goals_for - s.goals_against,
-      points: s.won * pointsForWin + s.drawn * pointsForDraw + s.lost * pointsForLoss,
-      rank: 0
-    }))
-
-    // タイブレーカー設定に基づいてソートして順位付け
-    standings.sort((a, b) => {
-      for (const rule of tiebreakerRules) {
-        switch (rule) {
-          case 'points':
-            if (b.points !== a.points) return b.points - a.points
-            break
-          case 'goal_difference':
-            if (b.goal_difference !== a.goal_difference) return b.goal_difference - a.goal_difference
-            break
-          case 'goals_scored':
-            if (b.goals_for !== a.goals_for) return b.goals_for - a.goals_for
-            break
-        }
-      }
-      return 0
-    })
-
-    standings.forEach((s, i) => { s.rank = i + 1 })
-
-    // 既存の順位を削除して再挿入
-    let deleteQuery = supabase
-      .from('standings')
-      .delete()
-      .eq('tournament_id', tournamentId)
-
-    if (groupId) {
-      deleteQuery = deleteQuery.eq('group_id', groupId)
-    } else {
-      deleteQuery = deleteQuery.is('group_id', null)
-    }
-    await deleteQuery
-
-    const { error } = await supabase
-      .from('standings')
-      .insert(standings as never)
-
-    if (error) handleSupabaseError(error)
-    return standings
+  /**
+   * 順位表の再計算（DB 関数 recalculate_standings を呼ぶ）。
+   *
+   * 計算は DB の中で行う（supabase/schema.sql の共有ブロック S4）:
+   *   ・対象は「予選・完了・A戦・承認済み（または承認フロー未使用）」の試合だけ
+   *   ・1 大会 1 チーム 1 行。同時に呼ばれても 1 つずつ計算する
+   * 通常は matches / teams のトリガーが自動で計算するので、この関数は
+   * 「手動で再計算」するときの入口として残している。
+   *
+   * 以前はブラウザが standings を全削除→全挿入していたため、会場担当では RLS で失敗し、
+   * 同時入力で行が重複し、決勝T・研修試合の結果が予選順位に混ざった（R-04 / R-05 / R-06）。
+   *
+   * @param _groupId 互換のために残している。大会単位でまとめて計算するので使わない。
+   */
+  async recalculate(tournamentId: number, _groupId?: string): Promise<void> {
+    const { error } = await supabase.rpc('recalculate_standings' as never, {
+      p_tournament_id: tournamentId,
+    } as never)
+    if (error) throw toAppError(error, '順位表の再計算に失敗しました')
   }
 }
 

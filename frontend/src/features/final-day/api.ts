@@ -8,6 +8,8 @@ import {
   type MixedVenueConfig,
 } from '@/lib/mixedVenueScheduler';
 import { standingApi } from '@/features/standings/api';
+import { matchApi, type StageMatchPayload } from '@/features/matches/api';
+import { computeStandings } from '@/lib/standings';
 
 // Supabase API response types
 interface StandingWithTeam {
@@ -130,57 +132,44 @@ async function getOverallTopTeams(tournamentId: number, count: number = 4): Prom
  * 試合データから直接順位を計算（standingsテーブルに依存しない）
  */
 async function calculateTopTeamsFromMatches(tournamentId: number, count: number): Promise<QualifyingTeam[]> {
-  const { data: teams } = await supabase
+  const { data: teamsData } = await supabase
     .from('teams')
     .select('id, name, short_name, group_id')
     .eq('tournament_id', tournamentId);
 
-  const { data: matches } = await supabase
+  const { data: matchesData } = await supabase
     .from('matches')
-    .select('home_team_id, away_team_id, home_score_total, away_score_total')
+    .select('home_team_id, away_team_id, home_score_total, away_score_total, stage, status, is_b_match, approval_status, result')
     .eq('tournament_id', tournamentId)
-    .eq('status', 'completed')
-    .or('is_b_match.is.null,is_b_match.eq.false');
+    .eq('stage', 'preliminary')
+    .eq('status', 'completed');
 
-  if (!teams || !matches) return [];
+  if (!teamsData || !matchesData) return [];
 
-  const stats = new Map<number, { pts: number; gd: number; gf: number; played: number }>();
-  for (const t of teams) {
-    stats.set(t.id, { pts: 0, gd: 0, gf: 0, played: 0 });
-  }
+  const teams = teamsData as Array<{ id: number; name: string; short_name?: string | null; group_id?: string | null }>;
+  const matches = matchesData as Array<{
+    home_team_id: number | null; away_team_id: number | null;
+    home_score_total: number | null; away_score_total: number | null;
+    stage?: string | null; status?: string | null; is_b_match?: boolean | null;
+    approval_status?: string | null; result?: string | null;
+  }>;
 
-  for (const m of matches) {
-    const h = m.home_team_id, a = m.away_team_id;
-    const hs = m.home_score_total ?? 0, as_ = m.away_score_total ?? 0;
-    const hStats = stats.get(h), aStats = stats.get(a);
-    if (!hStats || !aStats) continue;
+  // 順位の規則は lib/standings.ts（DB 関数と同じ）: 予選・完了・A戦のみ。全チームを 1 つの表で比べる
+  const ranked = computeStandings(
+    teams.map((t) => ({ id: t.id })),
+    matches.map((m) => ({
+      homeTeamId: m.home_team_id, awayTeamId: m.away_team_id,
+      homeScore: m.home_score_total, awayScore: m.away_score_total,
+      stage: m.stage, status: m.status, isBMatch: m.is_b_match,
+      approvalStatus: m.approval_status, result: m.result,
+    })),
+    { singleLeague: true }
+  ).filter((r) => r.played > 0);
 
-    hStats.played++; aStats.played++;
-    hStats.gf += hs; hStats.gd += (hs - as_);
-    aStats.gf += as_; aStats.gd += (as_ - hs);
-
-    if (hs > as_) { hStats.pts += 3; }
-    else if (hs < as_) { aStats.pts += 3; }
-    else { hStats.pts += 1; aStats.pts += 1; }
-  }
-
-  const sorted = Array.from(stats.entries())
-    .filter(([, s]) => s.played > 0)
-    .sort(([, a], [, b]) => {
-      if (b.pts !== a.pts) return b.pts - a.pts;
-      if (b.gd !== a.gd) return b.gd - a.gd;
-      return b.gf - a.gf;
-    });
-
-  console.log('[Finals] Calculated top teams from matches:', sorted.slice(0, count).map(([tid, s]) => {
-    const team = teams.find(t => t.id === tid);
-    return `${team?.short_name || team?.name}(pts:${s.pts},gd:${s.gd})`;
-  }));
-
-  return sorted.slice(0, count).map(([tid, s], idx) => {
-    const team = teams.find(t => t.id === tid);
+  return ranked.slice(0, count).map((r, idx) => {
+    const team = teams.find((t) => t.id === r.teamId);
     return {
-      teamId: tid,
+      teamId: r.teamId,
       teamName: team?.short_name || team?.name || '',
       groupId: team?.group_id || '',
       rank: 1,
@@ -282,10 +271,14 @@ export const finalDayApi = {
    * 最終日スケジュールを自動生成
    * - 決勝トーナメント（準決勝、3位決定戦、決勝）
    * - 研修試合（決勝進出チーム以外）
+   *
+   * 既存の最終日の試合（準決勝・3位決定戦・決勝・研修試合）は、DB 関数 1 回で新しいものに入れ替える。
+   * 結果が入力済みの試合があるときは、options.force を付けない限り DB が拒否する
+   * （ResultsExistError。何も変更されない）。
    */
   generateFinalDaySchedule: async (
     tournamentId: number,
-    options?: { qualificationRule?: 'group_based' | 'overall_ranking' },
+    options?: { qualificationRule?: 'group_based' | 'overall_ranking'; force?: boolean },
   ): Promise<MatchWithDetails[]> => {
     // 1. 大会設定を取得
     const { data: tournament, error: tournamentError } = await supabase
@@ -363,12 +356,8 @@ export const finalDayApi = {
     const mainVenue = finalsVenues[0]; // メイン会場（3位決定戦・決勝）
     const hasMultipleVenues = finalsVenues.length >= 2;
 
-    // 4. 既存の最終日試合を削除
-    await supabase
-      .from('matches')
-      .delete()
-      .eq('tournament_id', tournamentId)
-      .eq('match_date', finalDate);
+    // 4. 既存の最終日試合はここでは消さない。
+    //    下の 8. で、新しい試合と 1 回の DB 関数で入れ替える（途中で失敗しても半端に残らない: R-09）
 
     // 5. 準決勝の組み合わせを決定
     // bracket_method:
@@ -425,7 +414,7 @@ export const finalDayApi = {
     };
 
     // 7. 試合レコードを作成
-    const matchesToInsert = [];
+    const matchesToInsert: StageMatchPayload[] = [];
     let currentTime = finalsStartTime;
     let matchOrder = 1;
 
@@ -442,7 +431,6 @@ export const finalDayApi = {
 
     // 準決勝1（メイン会場）
     matchesToInsert.push({
-      tournament_id: tournamentId,
       venue_id: mainVenue.id,
       home_team_id: semifinalPairs[0][0].teamId,
       away_team_id: semifinalPairs[0][1].teamId,
@@ -450,7 +438,6 @@ export const finalDayApi = {
       match_time: currentTime,
       match_order: matchOrder++,
       stage: 'semifinal',
-      status: 'scheduled',
       notes: getSemifinalNote(0, semifinalPairs[0]),
     });
 
@@ -462,7 +449,6 @@ export const finalDayApi = {
     }
 
     matchesToInsert.push({
-      tournament_id: tournamentId,
       venue_id: sf2Venue.id,
       home_team_id: semifinalPairs[1][0].teamId,
       away_team_id: semifinalPairs[1][1].teamId,
@@ -470,7 +456,6 @@ export const finalDayApi = {
       match_time: sf2Time,
       match_order: matchOrder++,
       stage: 'semifinal',
-      status: 'scheduled',
       notes: getSemifinalNote(1, semifinalPairs[1]),
     });
     currentTime = addMinutes(currentTime, finalsMatchDuration + finalsIntervalMinutes);
@@ -479,7 +464,6 @@ export const finalDayApi = {
     // third_place_time が設定されていれば固定時刻を使用
     const thirdPlaceTime = t.third_place_time || currentTime;
     matchesToInsert.push({
-      tournament_id: tournamentId,
       venue_id: mainVenue.id,
       home_team_id: null,
       away_team_id: null,
@@ -487,7 +471,6 @@ export const finalDayApi = {
       match_time: thirdPlaceTime,
       match_order: matchOrder++,
       stage: 'third_place',
-      status: 'scheduled',
       notes: '3位決定戦（準決勝敗者同士）',
       home_seed: 'SF1敗者',
       away_seed: 'SF2敗者',
@@ -497,7 +480,6 @@ export const finalDayApi = {
     // final_time が設定されていれば固定時刻を使用
     const finalTime = t.final_time || addMinutes(thirdPlaceTime, finalsMatchDuration + finalsIntervalMinutes);
     matchesToInsert.push({
-      tournament_id: tournamentId,
       venue_id: mainVenue.id,
       home_team_id: null,
       away_team_id: null,
@@ -505,31 +487,29 @@ export const finalDayApi = {
       match_time: finalTime,
       match_order: matchOrder++,
       stage: 'final',
-      status: 'scheduled',
       notes: '決勝（準決勝勝者同士）',
       home_seed: 'SF1勝者',
       away_seed: 'SF2勝者',
     });
     console.log(`[Finals] 3位決定戦: ${thirdPlaceTime}, 決勝: ${finalTime}`);
 
-    // 8. 試合をDBに挿入
-    const { error: insertError } = await supabase
-      .from('matches')
-      .insert(matchesToInsert as never);
-
-    if (insertError) {
-      console.error('Failed to insert matches:', insertError);
-      throw new Error('試合の作成に失敗しました');
-    }
-
-    // 9. 研修試合（順位リーグ）も同時に生成
-    console.log('[Finals] 研修試合を同時生成中...');
+    // 8. 研修試合（順位リーグ）も、いま組んだ決勝トーナメントを前提に組み立てる（まだ DB には書かない）
+    let trainingMatches: StageMatchPayload[] | null = null;
     try {
-      await finalDayApi.generateTrainingMatches(tournamentId);
-      console.log('[Finals] 研修試合の生成完了');
+      trainingMatches = await buildTrainingMatches(tournamentId, matchesToInsert);
     } catch (trainingError) {
-      console.error('[Finals] 研修試合の生成に失敗（決勝トーナメントは生成済み）:', trainingError);
+      // 研修試合が組めない場合（最終日用の会場が未設定など）は、従来どおり決勝トーナメントだけ作る。
+      // このとき既存の研修試合には触れない。
+      console.error('[Finals] 研修試合を組めなかったため、決勝トーナメントだけ生成します:', trainingError);
     }
+
+    // 9. 既存の最終日の試合と、DB 関数 1 回で入れ替える
+    await matchApi.replaceStageMatches(
+      tournamentId,
+      trainingMatches ? ['semifinal', 'third_place', 'final', 'training'] : ['semifinal', 'third_place', 'final'],
+      [...matchesToInsert, ...(trainingMatches ?? [])],
+      { force: options?.force === true }
+    );
 
     // 10. 作成した全試合を取得して返す
     const { data: createdMatches, error: fetchError } = await supabase
@@ -943,8 +923,57 @@ export const finalDayApi = {
    * 研修試合（順位リーグ）を生成
    * 決勝進出チーム以外を順位ごとに会場割り当てして対戦
    * 制約（同地域、同リーグ、地元同士）を考慮して最適な組み合わせを生成
+   *
+   * 既存の研修試合は、DB 関数 1 回で新しいものに入れ替える（決勝トーナメントには触れない）。
+   * 結果が入力済みの研修試合があるときは、options.force を付けない限り DB が拒否する。
    */
-  generateTrainingMatches: async (tournamentId: number): Promise<MatchWithDetails[]> => {
+  generateTrainingMatches: async (
+    tournamentId: number,
+    options?: { force?: boolean }
+  ): Promise<MatchWithDetails[]> => {
+    const trainingMatches = await buildTrainingMatches(tournamentId, null);
+    await matchApi.replaceStageMatches(tournamentId, ['training'], trainingMatches, {
+      force: options?.force === true,
+    });
+
+    // 作成した試合を取得して返す
+    const { data: createdMatches, error: fetchError } = await supabase
+      .from('matches')
+      .select(`
+        *,
+        home_team:teams!matches_home_team_id_fkey(*),
+        away_team:teams!matches_away_team_id_fkey(*),
+        venue:venues(*)
+      `)
+      .eq('tournament_id', tournamentId)
+      .eq('stage', 'training')
+      .order('match_time');
+
+    if (fetchError) throw fetchError;
+    return (createdMatches || []) as MatchWithDetails[];
+  },
+};
+
+/** 研修試合を組むときに参照する、決勝トーナメントの試合（会場・チーム・時刻） */
+interface FinalsRef {
+  stage: string;
+  venue_id: number;
+  home_team_id: number | null;
+  away_team_id: number | null;
+  match_time: string;
+}
+
+/**
+ * 研修試合（順位リーグ）を組み立てる。DB には書かない（読むだけ）。
+ *
+ * @param finals 前提にする決勝トーナメントの試合。null なら DB にある決勝トーナメントを読む。
+ *               最終日をまとめて生成するときは、これから保存する試合を渡す。
+ */
+async function buildTrainingMatches(
+  tournamentId: number,
+  finals: FinalsRef[] | null
+): Promise<StageMatchPayload[]> {
+  {
     // 1. 大会設定を取得
     const { data: tournament, error: tournamentError } = await supabase
       .from('tournaments')
@@ -957,7 +986,6 @@ export const finalDayApi = {
     }
 
     const t2 = tournament as TournamentSettings;
-    const qualificationRule = t2.qualification_rule || 'group_based';
     const finalDate = t2.end_date;
     if (!finalDate) {
       throw new Error('大会終了日が設定されていません');
@@ -979,17 +1007,24 @@ export const finalDayApi = {
       return `${String(newH).padStart(2, '0')}:${String(newM).padStart(2, '0')}`;
     };
 
-    // 2. 決勝進出チームを取得（既に生成済みの準決勝試合から確実に取得）
-    let qualifyingTeamIds: number[] = [];
-    const { data: sfMatches } = await supabase
-      .from('matches')
-      .select('home_team_id, away_team_id')
-      .eq('tournament_id', tournamentId)
-      .in('stage', ['semifinal', 'third_place', 'final']);
+    // 2. 決勝トーナメントの試合（渡されていなければ DB から読む）
+    let finalsRef: FinalsRef[];
+    if (finals) {
+      finalsRef = finals;
+    } else {
+      const { data: finalsData } = await supabase
+        .from('matches')
+        .select('stage, venue_id, home_team_id, away_team_id, match_time')
+        .eq('tournament_id', tournamentId)
+        .in('stage', ['semifinal', 'third_place', 'final']);
+      finalsRef = (finalsData || []) as FinalsRef[];
+    }
 
-    if (sfMatches && sfMatches.length > 0) {
+    // 決勝進出チーム = 決勝トーナメントの試合に入っているチーム
+    let qualifyingTeamIds: number[] = [];
+    if (finalsRef.length > 0) {
       const ids = new Set<number>();
-      for (const m of sfMatches as Array<{ home_team_id: number | null; away_team_id: number | null }>) {
+      for (const m of finalsRef) {
         if (m.home_team_id) ids.add(m.home_team_id);
         if (m.away_team_id) ids.add(m.away_team_id);
       }
@@ -1018,15 +1053,8 @@ export const finalDayApi = {
     }
 
     // メイン決勝会場（3位決定戦・決勝を行う会場）を研修試合から除外
-    // メイン会場 = is_finals_venue かつ 3位決定戦/決勝が配置される会場
-    const { data: mainFinalsMatches } = await supabase
-      .from('matches')
-      .select('venue_id')
-      .eq('tournament_id', tournamentId)
-      .in('stage', ['third_place', 'final']);
-
     const mainFinalsVenueIds = new Set(
-      (mainFinalsMatches || []).map((m: { venue_id: number }) => m.venue_id)
+      finalsRef.filter((m) => m.stage === 'third_place' || m.stage === 'final').map((m) => m.venue_id)
     );
 
     // 研修試合用の会場からメイン決勝会場を除外
@@ -1090,12 +1118,7 @@ export const finalDayApi = {
       playedPairs.add(key);
     });
 
-    // 6. 既存の研修試合を削除
-    await supabase
-      .from('matches')
-      .delete()
-      .eq('tournament_id', tournamentId)
-      .eq('stage', 'training');
+    // 6. 既存の研修試合はここでは消さない（呼び出し側が、新しい試合と 1 回の DB 関数で入れ替える: R-09）
 
     // 7. チームを順位ごとにグループ化
     interface TeamInfo {
@@ -1252,20 +1275,7 @@ export const finalDayApi = {
     // 11. 各会場で最適な対戦パターンを選択
     // 4チームの場合、2試合ずつの組み合わせパターンは3通り:
     //   パターン1: (0v1, 2v3)  パターン2: (0v2, 1v3)  パターン3: (0v3, 1v2)
-    interface MatchInsertPayload {
-      tournament_id: number;
-      venue_id: number;
-      home_team_id: number;
-      away_team_id: number;
-      match_date: string;
-      match_time: string;
-      match_order: number;
-      stage: string;
-      status: string;
-      notes: string;
-      is_b_match: boolean;
-    }
-    const matchesToInsert: MatchInsertPayload[] = [];
+    const matchesToInsert: StageMatchPayload[] = [];
 
     // is_finals_venue情報を取得するため型を拡張
     interface VenueWithFinals extends VenueInfo { is_finals_venue?: boolean; }
@@ -1337,17 +1347,13 @@ export const finalDayApi = {
 
       if (isFinalsVenue) {
         // 決勝会場: その会場の準決勝終了後から研修試合を開始
-        const { data: finalsAtVenue } = await supabase
-          .from('matches')
-          .select('match_time')
-          .eq('tournament_id', tournamentId)
-          .eq('venue_id', venue.id)
-          .in('stage', ['semifinal', 'third_place', 'final'])
-          .order('match_time', { ascending: false })
-          .limit(1);
+        const finalsTimesAtVenue = finalsRef
+          .filter((m) => m.venue_id === venue.id)
+          .map((m) => m.match_time)
+          .sort();
 
-        if (finalsAtVenue && finalsAtVenue.length > 0) {
-          const lastFinalsTime = (finalsAtVenue[0] as { match_time: string }).match_time;
+        if (finalsTimesAtVenue.length > 0) {
+          const lastFinalsTime = finalsTimesAtVenue[finalsTimesAtVenue.length - 1];
           // HH:MM:SS → HH:MM
           const timeParts = lastFinalsTime.split(':');
           const lastTimeStr = `${timeParts[0]}:${timeParts[1]}`;
@@ -1382,7 +1388,6 @@ export const finalDayApi = {
         const [i, j] = effectivePattern[pIdx];
         const isBMatch = pIdx >= aMatchCount;
         matchesToInsert.push({
-          tournament_id: tournamentId,
           venue_id: venue.id,
           home_team_id: teamsInVenue[i].teamId,
           away_team_id: teamsInVenue[j].teamId,
@@ -1390,7 +1395,6 @@ export const finalDayApi = {
           match_time: currentTime,
           match_order: matchOrder++,
           stage: 'training',
-          status: 'scheduled',
           notes: `${avgRank}位リーグ${isBMatch ? '(B)' : ''}`,
           is_b_match: isBMatch,
         });
@@ -1401,15 +1405,13 @@ export const finalDayApi = {
       const emptySlots = totalSlots - effectivePattern.length;
       for (let s = 0; s < emptySlots; s++) {
         matchesToInsert.push({
-          tournament_id: tournamentId,
           venue_id: venue.id,
-          home_team_id: null as unknown as number,
-          away_team_id: null as unknown as number,
+          home_team_id: null,
+          away_team_id: null,
           match_date: finalDate,
           match_time: currentTime,
           match_order: matchOrder++,
           stage: 'training',
-          status: 'scheduled',
           notes: '空き枠',
           is_b_match: false,
         });
@@ -1419,32 +1421,6 @@ export const finalDayApi = {
       console.log(`[Training] 会場${venue.id}: ${teamsInVenue.length}チーム, ${effectivePattern.length}試合+${emptySlots}空き枠=${totalSlots}枠${isFinalsVenue ? '(SF会場)' : ''} (${avgRank}位リーグ)`);
     }
 
-    // 10. 試合をDBに挿入
-    if (matchesToInsert.length > 0) {
-      const { error: insertError } = await supabase
-        .from('matches')
-        .insert(matchesToInsert as never);
-
-      if (insertError) {
-        console.error('Failed to insert training matches:', insertError);
-        throw new Error('研修試合の作成に失敗しました');
-      }
-    }
-
-    // 11. 作成した試合を取得して返す
-    const { data: createdMatches, error: fetchError } = await supabase
-      .from('matches')
-      .select(`
-        *,
-        home_team:teams!matches_home_team_id_fkey(*),
-        away_team:teams!matches_away_team_id_fkey(*),
-        venue:venues(*)
-      `)
-      .eq('tournament_id', tournamentId)
-      .eq('stage', 'training')
-      .order('match_time');
-
-    if (fetchError) throw fetchError;
-    return (createdMatches || []) as MatchWithDetails[];
-  },
-};
+    return matchesToInsert;
+  }
+}

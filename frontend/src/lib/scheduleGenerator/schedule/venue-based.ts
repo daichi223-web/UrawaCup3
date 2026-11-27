@@ -9,84 +9,14 @@ import type {
   GeneratedMatchWithBMatch,
   VenueBasedScheduleResult,
   ScheduleConfig,
-  MatchPatternEntry,
 } from '../types'
 import {
   DEFAULT_START_TIME,
   DEFAULT_MATCH_DURATION,
   DEFAULT_INTERVAL,
-  getMatchPattern,
 } from '../constants'
 import { generateKickoffTimes } from '../utils/kickoff'
-
-/**
- * 会場のチーム構成に基づいて地元同士を完全回避する試合パターンを生成
- */
-function generateMatchPatternForVenue(
-  teams: { teamType?: string }[]
-): MatchPatternEntry[] {
-  if (teams.length !== 4) {
-    return getMatchPattern('B')
-  }
-
-  const localIndices: number[] = []
-  const invitedIndices: number[] = []
-
-  teams.forEach((team, idx) => {
-    if (team.teamType === 'local') {
-      localIndices.push(idx + 1)
-    } else {
-      invitedIndices.push(idx + 1)
-    }
-  })
-
-  // 地元2 + 招待2 の場合
-  if (localIndices.length === 2 && invitedIndices.length === 2) {
-    const [L1, L2] = localIndices
-    const [I1, I2] = invitedIndices
-
-    return [
-      { slot: 1, home: L1, away: I1, isBMatch: false },
-      { slot: 2, home: L2, away: I2, isBMatch: false },
-      { slot: 3, home: L1, away: I1, isBMatch: true },
-      { slot: 4, home: L1, away: I2, isBMatch: false },
-      { slot: 5, home: L2, away: I1, isBMatch: false },
-      { slot: 6, home: L2, away: I2, isBMatch: true },
-    ]
-  }
-
-  // 地元3 + 招待1 の場合
-  if (localIndices.length === 3 && invitedIndices.length === 1) {
-    const [L1, L2, L3] = localIndices
-    const [I1] = invitedIndices
-
-    return [
-      { slot: 1, home: L1, away: I1, isBMatch: false },
-      { slot: 2, home: L2, away: L3, isBMatch: false },
-      { slot: 3, home: L2, away: I1, isBMatch: true },
-      { slot: 4, home: L1, away: L2, isBMatch: false },
-      { slot: 5, home: L3, away: I1, isBMatch: false },
-      { slot: 6, home: L1, away: I1, isBMatch: true },
-    ]
-  }
-
-  // 地元1 + 招待3 の場合
-  if (localIndices.length === 1 && invitedIndices.length === 3) {
-    const [L1] = localIndices
-    const [I1, I2, I3] = invitedIndices
-
-    return [
-      { slot: 1, home: L1, away: I1, isBMatch: false },
-      { slot: 2, home: I2, away: I3, isBMatch: false },
-      { slot: 3, home: L1, away: I2, isBMatch: true },
-      { slot: 4, home: L1, away: I3, isBMatch: false },
-      { slot: 5, home: I1, away: I2, isBMatch: false },
-      { slot: 6, home: L1, away: I1, isBMatch: true },
-    ]
-  }
-
-  return getMatchPattern('B')
-}
+import { getVenueMatchPattern } from '../pattern'
 
 /**
  * 会場配置ベースの日程生成
@@ -138,8 +68,9 @@ export function generateVenueBasedSchedule(
         if (venueTeams.length < 2) continue
       }
 
+      // 試合パターンは pattern.ts が唯一の定義（最適化器の採点と同じ関数を使う）
       const teamsForPattern = venueTeams.map(t => ({ teamType: t.teamType }))
-      const matchPattern = generateMatchPatternForVenue(teamsForPattern)
+      const matchPattern = getVenueMatchPattern(teamsForPattern)
 
       for (const pattern of matchPattern) {
         const homeTeam = venueTeams[pattern.home - 1]

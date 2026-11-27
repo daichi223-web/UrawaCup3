@@ -119,16 +119,21 @@ export const useMatchStore = create<MatchState>((set, _get) => ({
   updateMatchScore: async (matchId, score) => {
     set({ isLoading: true, error: null })
     try {
+      // PK 戦のスコアも渡す（渡さないと、同点の決勝トーナメントの勝敗が保存されない）。
+      // 得点者はこのストアからは送らない（第 3 引数を省略 = 得点者には触れない）。
       const data = await matchesApi.updateScore(matchId, {
         home_score_half1: score.homeScoreHalf1,
         home_score_half2: score.homeScoreHalf2,
         away_score_half1: score.awayScoreHalf1,
         away_score_half2: score.awayScoreHalf2,
+        has_penalty_shootout: score.hasPenaltyShootout === true,
+        home_pk: score.hasPenaltyShootout ? score.homePK ?? null : null,
+        away_pk: score.hasPenaltyShootout ? score.awayPK ?? null : null,
         status: 'completed'
       })
 
       // 一覧を更新
-      const updatedData = data as Partial<MatchWithDetails>
+      const updatedData = data as unknown as Partial<MatchWithDetails>
       set((state) => ({
         matches: state.matches.map((m) =>
           m.id === matchId ? { ...m, ...updatedData } : m
@@ -427,18 +432,22 @@ export const useMatchStore = create<MatchState>((set, _get) => ({
   resubmitMatch: async (matchId, _userId) => {
     set({ isLoading: true, error: null })
     try {
+      // 承認状態だけを「承認待ち」に戻す。却下理由は書き換えない（履歴として残す）。
+      // DB のトリガー guard_match_update は、管理者以外が rejection_reason を変えると止めるので、
+      // 以前のように rejection_reason: null を一緒に送ると必ず失敗していた。
+      // なお会場担当は matches を直接は更新できない（DB のポリシー）。会場担当の「再提出」は、
+      // 結果を保存し直すこと（save_match_result が承認待ちに戻す）で行う。この関数は管理者用。
       await matchesApi.update(matchId, {
         approval_status: 'pending',
-        rejection_reason: null
       })
 
       // 一覧を更新
       set((state) => ({
         matches: state.matches.map(m =>
-          m.id === matchId ? { ...m, approvalStatus: 'pending' as const, rejectionReason: undefined } : m
+          m.id === matchId ? { ...m, approvalStatus: 'pending' as const } : m
         ),
         selectedMatch: state.selectedMatch?.id === matchId
-          ? { ...state.selectedMatch, approvalStatus: 'pending' as const, rejectionReason: undefined }
+          ? { ...state.selectedMatch, approvalStatus: 'pending' as const }
           : state.selectedMatch,
         isLoading: false,
       }))

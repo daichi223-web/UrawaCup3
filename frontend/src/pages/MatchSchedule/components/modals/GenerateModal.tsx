@@ -49,6 +49,11 @@ export function GenerateModal({
             <>
               予選リーグの日程を自動生成します。
               <br />
+              <span className="text-sm text-red-600">
+                ※ いまある予選リーグの試合は、すべて新しい日程に置き換わります。
+                結果が入力済みの試合があるときは、生成の前に確認を表示します。
+              </span>
+              <br />
               <span className="text-sm text-gray-500">
                 {useGroupSystem ? (
                   <>
@@ -70,6 +75,11 @@ export function GenerateModal({
           {generateType === 'finals' && (
             <>
               決勝トーナメント＋研修試合を生成します。
+              <br />
+              <span className="text-sm text-red-600">
+                ※ いまある準決勝・3位決定戦・決勝・研修試合は、すべて置き換わります。
+                結果が入力済みの試合があるときは、生成の前に確認を表示します。
+              </span>
               <div className="mt-3 space-y-2">
                 <p className="text-sm font-medium text-gray-700">決勝進出チームの決定方法:</p>
                 <label className="flex items-start gap-2 p-3 border rounded-lg cursor-pointer hover:bg-blue-50 has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">

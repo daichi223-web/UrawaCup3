@@ -34,7 +34,9 @@ function tournamentToForm(tournament: Tournament): TournamentForm {
     year: tournament.year || new Date().getFullYear(),
     startDate: tournament.start_date || '',
     endDate: tournament.end_date || '',
-    gameMinutes: tournament.game_minutes ?? 20,
+    // 「試合時間」は tournaments.match_duration（日程生成が使う列）を表示・保存する。
+    // 以前は存在しない列 game_minutes を読み書きしていて、常に 20 と表示され、保存もされなかった（R-19）
+    gameMinutes: tournament.match_duration ?? tournament.game_minutes ?? 50,
     intervalMinutes: tournament.interval_minutes ?? 5,
     useGroupSystem: tournament.use_group_system ?? true,
     teamsPerGroup: tournament.teams_per_group ?? 6,
@@ -203,6 +205,7 @@ export function useSettings() {
       const coreData: Record<string, unknown> = {
           name: form.name,
           year: form.year,
+          match_duration: form.gameMinutes,
           interval_minutes: form.intervalMinutes,
           use_group_system: form.useGroupSystem,
           teams_per_group: form.teamsPerGroup,

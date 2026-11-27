@@ -4,7 +4,7 @@
  */
 
 import type { TeamForAssignment, ConstraintScores, VenueAssignmentResult } from '../types'
-import { A_MATCH_PAIR_INDICES, B_MATCH_PAIR_INDICES } from '../constants'
+import { getVenuePairIndices } from '../pattern'
 import { calculatePairConflict } from '../utils/pairs'
 import {
   encodeLexToScoreWithBMatch,
@@ -41,8 +41,10 @@ export function evaluateAssignment(
   for (const [, teams] of assignments) {
     if (teams.length < 4) continue
 
+    const { aPairs, bPairs } = getVenuePairIndices(teams)
+
     // A戦ペアを評価
-    for (const [i, j] of A_MATCH_PAIR_INDICES) {
+    for (const [i, j] of aPairs) {
       const conflict = calculatePairConflict(teams[i], teams[j], scores)
       totalScore += conflict.score
       if (conflict.sameLeague) details.sameLeaguePairs++
@@ -59,7 +61,7 @@ export function evaluateAssignment(
     }
 
     // B戦ペアを評価（低ウェイト）
-    for (const [i, j] of B_MATCH_PAIR_INDICES) {
+    for (const [i, j] of bPairs) {
       const conflict = calculatePairConflict(teams[i], teams[j], scores)
       totalScore += conflict.score * bMatchWeight
 
@@ -90,11 +92,13 @@ export function evaluateVenueScore(
 ): number {
   let score = 0
   const bMatchWeight = 0.1
+  const ordered = order.map(i => teams[i])
+  const { aPairs, bPairs } = getVenuePairIndices(ordered)
 
   // A戦の制約スコア
-  for (const [i, j] of A_MATCH_PAIR_INDICES) {
-    const team1 = teams[order[i]]
-    const team2 = teams[order[j]]
+  for (const [i, j] of aPairs) {
+    const team1 = ordered[i]
+    const team2 = ordered[j]
 
     score += calculatePairConflict(team1, team2, scores).score
 
@@ -107,9 +111,9 @@ export function evaluateVenueScore(
   }
 
   // B戦の制約スコア（低ウェイト）
-  for (const [i, j] of B_MATCH_PAIR_INDICES) {
-    const team1 = teams[order[i]]
-    const team2 = teams[order[j]]
+  for (const [i, j] of bPairs) {
+    const team1 = ordered[i]
+    const team2 = ordered[j]
 
     score += calculatePairConflict(team1, team2, scores).score * bMatchWeight
 

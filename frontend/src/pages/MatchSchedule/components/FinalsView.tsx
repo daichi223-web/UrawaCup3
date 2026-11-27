@@ -19,7 +19,6 @@ export function FinalsView({
   allMatches,
   venues,
   allTeams,
-  hasTrainingMatches,
   isUpdatingBracket,
   onSwapTeams,
   onUpdateBracket,

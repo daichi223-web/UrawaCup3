@@ -109,6 +109,8 @@ export interface Tournament {
   start_date: string
   end_date: string
   game_minutes: number
+  /** 予選の試合時間（分）。DB の実際の列。日程生成はこの値を使う */
+  match_duration?: number
   interval_minutes: number
   use_group_system: boolean
   teams_per_group: number

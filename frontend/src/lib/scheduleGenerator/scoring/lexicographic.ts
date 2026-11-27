@@ -5,7 +5,7 @@
  */
 
 import type { TeamForAssignment, LexPairScore, LexPairScoreWithBMatch } from '../types'
-import { A_MATCH_PAIR_INDICES, B_MATCH_PAIR_INDICES } from '../constants'
+import { getVenuePairIndices } from '../pattern'
 import { makePairKey } from '../utils/pairs'
 
 /**
@@ -106,26 +106,25 @@ export function evaluateAssignmentLex(
   for (const [, teams] of assignments) {
     if (teams.length < 4) continue
 
+    // その並び順・チーム構成で実際に組まれる A戦・B戦を採点する（pattern.ts）
+    const { aPairs, bPairs } = getVenuePairIndices(teams)
+
     // A戦評価（bannedAMatchPairs を使用）
-    for (const [i, j] of A_MATCH_PAIR_INDICES) {
-      if (i < teams.length && j < teams.length) {
-        const pairLex = evaluatePairLex(teams[i], teams[j], bannedAMatchPairs)
-        total.sameLeague += pairLex.sameLeague
-        total.sameRegion += pairLex.sameRegion
-        total.localVsLocal += pairLex.localVsLocal
-        total.day1Repeat += pairLex.day1Repeat
-      }
+    for (const [i, j] of aPairs) {
+      const pairLex = evaluatePairLex(teams[i], teams[j], bannedAMatchPairs)
+      total.sameLeague += pairLex.sameLeague
+      total.sameRegion += pairLex.sameRegion
+      total.localVsLocal += pairLex.localVsLocal
+      total.day1Repeat += pairLex.day1Repeat
     }
 
     // B戦評価（bannedBMatchPairs を使用）
-    for (const [i, j] of B_MATCH_PAIR_INDICES) {
-      if (i < teams.length && j < teams.length) {
-        const pairLex = evaluatePairLex(teams[i], teams[j], bannedBMatchPairs)
-        total.bMatchSameLeague += pairLex.sameLeague
-        total.bMatchSameRegion += pairLex.sameRegion
-        total.bMatchLocalVsLocal += pairLex.localVsLocal
-        total.day1Repeat += pairLex.day1Repeat
-      }
+    for (const [i, j] of bPairs) {
+      const pairLex = evaluatePairLex(teams[i], teams[j], bannedBMatchPairs)
+      total.bMatchSameLeague += pairLex.sameLeague
+      total.bMatchSameRegion += pairLex.sameRegion
+      total.bMatchLocalVsLocal += pairLex.localVsLocal
+      total.day1Repeat += pairLex.day1Repeat
     }
   }
 
@@ -148,10 +147,14 @@ export function evaluateVenueLexScore(
     day1Repeat: 0,
   }
 
+  // その並び順にしたときに実際に組まれる A戦・B戦を採点する（pattern.ts）
+  const ordered = order.map(i => teams[i])
+  const { aPairs, bPairs } = getVenuePairIndices(ordered)
+
   // A戦の制約（フルウェイト、A戦禁止ペアでday1Repeatチェック）
-  for (const [i, j] of A_MATCH_PAIR_INDICES) {
-    const team1 = teams[order[i]]
-    const team2 = teams[order[j]]
+  for (const [i, j] of aPairs) {
+    const team1 = ordered[i]
+    const team2 = ordered[j]
     const pairLex = evaluatePairLex(team1, team2, bannedAMatchPairs)
     total.sameLeague += pairLex.sameLeague
     total.sameRegion += pairLex.sameRegion
@@ -160,9 +163,9 @@ export function evaluateVenueLexScore(
   }
 
   // B戦の制約（0.001倍 = タイブレーカーとして使用）
-  for (const [i, j] of B_MATCH_PAIR_INDICES) {
-    const team1 = teams[order[i]]
-    const team2 = teams[order[j]]
+  for (const [i, j] of bPairs) {
+    const team1 = ordered[i]
+    const team2 = ordered[j]
     const pairLex = evaluatePairLex(team1, team2, bannedBMatchPairs)
     total.localVsLocal += pairLex.localVsLocal * 0.001
     total.sameRegion += pairLex.sameRegion * 0.001

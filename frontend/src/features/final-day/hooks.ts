@@ -57,7 +57,7 @@ export function useGenerateFinalDaySchedule(tournamentId: number) {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (options?: { qualificationRule?: 'group_based' | 'overall_ranking' }) =>
+    mutationFn: (options?: { qualificationRule?: 'group_based' | 'overall_ranking'; force?: boolean }) =>
       finalDayApi.generateFinalDaySchedule(tournamentId, options),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: finalDayKeys.all });
